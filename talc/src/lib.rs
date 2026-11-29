@@ -13,6 +13,9 @@
 // lock_api from Talc's public API, so it shouldn't be an API liability.
 pub use lock_api;
 
+#[cfg(feature = "wasm-sharded")]
+extern crate std;
+
 #[cfg(test)]
 #[macro_use]
 mod test_utils;
@@ -24,6 +27,8 @@ pub mod cell;
 pub mod source;
 pub mod sync;
 pub mod wasm;
+#[cfg(all(feature = "wasm-sharded", target_arch = "wasm32"))]
+pub mod wasm_sharded;
 
 pub use base::binning::DefaultBinning;
 
