@@ -167,7 +167,10 @@ impl Bin {
     }
 }
 
+const TLS_READY: u64 = 0x5441_4C43_5348_5244;
+
 struct ThreadState {
+    magic: u64,
     shard: u8,
     bins: [Bin; NUM_BINS],
 }
@@ -188,8 +191,31 @@ impl ThreadState {
 // allocator during thread teardown.
 std::thread_local! {
     static STATE: UnsafeCell<ThreadState> = const {
-        UnsafeCell::new(ThreadState { shard: u8::MAX, bins: [Bin::new(); NUM_BINS] })
+        UnsafeCell::new(ThreadState {
+            magic: TLS_READY,
+            shard: u8::MAX,
+            bins: [Bin::new(); NUM_BINS],
+        })
     };
+}
+
+#[inline]
+fn with_state<R>(f: impl FnOnce(&mut ThreadState) -> R) -> Option<R> {
+    STATE
+        .try_with(|cell| {
+            // Worker startup allocates its TLS block via `__wbindgen_malloc` before
+            // `__wasm_init_tls` runs (`__tls_base == 0`). When `STATE` is at TLS
+            // offset 0, `try_with` returns `Err`; at a non-zero offset, checking
+            // `magic` through the raw pointer avoids creating `&mut` or writing to
+            // shared low linear memory.
+            let ptr = cell.get();
+            if unsafe { (*ptr).magic } != TLS_READY {
+                return None;
+            }
+            Some(f(unsafe { &mut *ptr }))
+        })
+        .ok()
+        .flatten()
 }
 
 #[inline]
@@ -241,17 +267,16 @@ unsafe impl GlobalAlloc for ShardedTalc {
             return layout.align() as *mut u8;
         }
         let Some(bin) = bin_of(layout) else {
-            let shard = STATE.with(|s| unsafe { &mut *s.get() }.shard());
+            let shard = with_state(|s| s.shard()).unwrap_or(0);
             return unsafe { HEAPS[shard].0.alloc(layout) };
         };
-        STATE.with(|cell| {
-            let state = unsafe { &mut *cell.get() };
+        let slot = slot_layout(bin);
+        with_state(|state| {
             let shard = state.shard();
             let cached = unsafe { state.bins[bin].pop() };
             if !cached.is_null() {
                 return cached;
             }
-            let slot = slot_layout(bin);
             let mut talc = HEAPS[shard].0.lock();
             let first = unsafe { talc.allocate(slot) }.map_or(ptr::null_mut(), NonNull::as_ptr);
             if first.is_null() {
@@ -265,6 +290,7 @@ unsafe impl GlobalAlloc for ShardedTalc {
             }
             first
         })
+        .unwrap_or_else(|| unsafe { HEAPS[0].0.alloc(slot) })
     }
 
     #[inline]
@@ -287,8 +313,7 @@ unsafe impl GlobalAlloc for ShardedTalc {
             return unsafe { heap.0.dealloc(p, layout) };
         };
         let slot = slot_layout(bin);
-        let cached = STATE.with(|cell| {
-            let state = unsafe { &mut *cell.get() };
+        let cached = with_state(|state| {
             // A block from another shard must not enter this thread's cache: a later
             // flush would hand it to the wrong heap.
             if state.shard() != owner {
@@ -306,7 +331,8 @@ unsafe impl GlobalAlloc for ShardedTalc {
                 }
             }
             true
-        });
+        })
+        .unwrap_or(false);
         if !cached {
             unsafe { heap.0.lock().deallocate(p, slot) };
         }
